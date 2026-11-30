@@ -23,7 +23,7 @@ def _read_group_ids(header: str) -> list[str]:
     return ids
 
 
-def _member_configurations(headers, sample):
+def _member_configurations(headers, sample, *, namespace_qnames=True):
     """Preserve unique RG IDs, disambiguate collisions, and handle missing RG."""
     original = [_read_group_ids(header) for header in headers]
     counts = Counter(rg for ids in original for rg in ids)
@@ -50,6 +50,7 @@ def _member_configurations(headers, sample):
         configs.append({
             "sample": sample,
             "prefix": f"ipyrad2.{i}:",
+            "namespace_qnames": namespace_qnames,
             "read_groups": mapping,
             "untagged": allocate(f"ipyrad2.{i}.untagged") if synthetic else next(iter(mapping.values())),
             "synthetic_untagged": synthetic,
@@ -83,10 +84,11 @@ def rewrite_sam(source, target, config):
             raise IPyradError("Malformed SAM record while grouping BAMs")
         # HTSlib overlap correction uses query names; namespace templates by
         # source BAM even when two libraries reused identical QNAMEs.
-        name = prefix + "q:" + fields[0]
-        if len(name) > 254:
-            name = prefix + "h:" + hashlib.sha256(fields[0].encode()).hexdigest()
-        fields[0] = name
+        if config.get("namespace_qnames", True):
+            name = prefix + "q:" + fields[0]
+            if len(name) > 254:
+                name = prefix + "h:" + hashlib.sha256(fields[0].encode()).hexdigest()
+            fields[0] = name
         tagged = False
         for i, field in enumerate(fields[11:], 11):
             if field.startswith("RG:"):

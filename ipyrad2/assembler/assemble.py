@@ -1131,6 +1131,7 @@ def _prepare_analysis_bams(
     workers: int,
     log_level: str,
     relaxed_pairs: bool = False,
+    rename_singletons: set[str] | None = None,
 ) -> dict[str, FilteredAnalysisBamResult]:
     """Write temp filtered BAMs for all assemble inputs and return their stats."""
     _log_mapped_read_filter_settings(
@@ -1160,6 +1161,8 @@ def _prepare_analysis_bams(
                 "max_nm": max_nm,
                 "min_aligned_len": min_aligned_len,
                 "threads": threads,
+                **({"normalize_sample_name": True}
+                   if sname in (rename_singletons or ()) else {}),
             },
         )
     return run_with_pool(jobs, log_level, workers, msg="Filtering mapped reads")
@@ -2136,6 +2139,10 @@ def run_assembler(
     # Prepare one combined sample map, then replace the original BAMs with the
     # filtered analysis BAMs that downstream assemble stages should consume.
     all_dict = wgs_dict | bam_dict
+    rename_singletons = {
+        sname for sname, path in all_dict.items()
+        if isinstance(path, Path) and rename_map.get(path.name) == sname
+    }
     snames = sorted(all_dict)
     startup_workers = max(1, min(cores, len(snames)))
     consensus_workers = max(1, min(cores, len(snames)))
@@ -2224,6 +2231,7 @@ def run_assembler(
         threads=threads,
         workers=workers,
         log_level=log_level,
+        rename_singletons=rename_singletons,
         )
     )
     if has_groups and not keep_tmpdir:

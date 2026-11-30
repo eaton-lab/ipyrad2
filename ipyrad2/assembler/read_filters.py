@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass, field
 from pathlib import Path
 import json
@@ -305,6 +307,7 @@ def prepare_filtered_analysis_bam(
     min_aligned_len: int | None,
     threads: int,
     relaxed_pairs: bool = False,
+    normalize_sample_name: bool = False,
 ) -> FilteredAnalysisBamResult:
     """Write and index one pre-paralog assemble BAM plus its filter counts."""
     out_bam = get_analysis_bam_path(tmpdir, sname)
@@ -338,21 +341,44 @@ def prepare_filtered_analysis_bam(
     )
     if expr is not None:
         cmd.extend(["-e", expr])
-    if is_paired:
-        # HTSlib does not correct overlaps for non-PROPER_PAIR reads even with
-        # --count-orphans. Correct only those pairs, retaining original flags.
-        cmd.extend(["-u", str(bam_file)])
-        run_pipeline([
-            cmd,
-            [BIN_SAM, "collate", "-u", "-O", "-T", str(out_bam.with_suffix(".collate")), "-"],
-            [BIN_SAM, "view", "-h", "-"],
-            [sys.executable, "-m", "ipyrad2.assembler.pair_overlaps",
-             "--stats", str(out_bam.with_suffix(".overlaps.json"))],
-            [BIN_SAM, "sort", "-@", str(max(1, threads)), "-o", str(out_bam), "-"],
-        ])
-    else:
-        cmd.extend(["-o", str(out_bam), str(bam_file)])
-        run_pipeline([cmd])
+    with ExitStack() as stack:
+        rename_steps = []
+        if normalize_sample_name:
+            # Explicit singleton --rename must propagate to the @RG SM tags
+            # used by bcftools, not just the assemble dictionary/filenames.
+            # Normalize only the temporary filtered stream; preserve original
+            # BAM, read-group IDs, library tags, and singleton query names.
+            from .bam_grouping import _member_configurations
+            _, header, _ = run_pipeline([[BIN_SAM, "view", "-H", str(bam_file)]])
+            config, = _member_configurations([header.decode()], sname,
+                                              namespace_qnames=False)
+            scratch = Path(stack.enter_context(TemporaryDirectory(
+                prefix=".rename-", dir=out_bam.parent)))
+            config_path = scratch / "config.json"
+            config_path.write_text(json.dumps(config))
+            rename_steps = [[sys.executable, "-m", "ipyrad2.assembler.bam_grouping",
+                             str(config_path)]]
+        if is_paired:
+            # HTSlib does not correct overlaps for non-PROPER_PAIR reads even with
+            # --count-orphans. Correct only those pairs, retaining original flags.
+            cmd.extend(["-u", str(bam_file)])
+            run_pipeline([
+                cmd,
+                [BIN_SAM, "collate", "-u", "-O", "-T", str(out_bam.with_suffix(".collate")), "-"],
+                [BIN_SAM, "view", "-h", "-"],
+                *rename_steps,
+                [sys.executable, "-m", "ipyrad2.assembler.pair_overlaps",
+                 "--stats", str(out_bam.with_suffix(".overlaps.json"))],
+                [BIN_SAM, "sort", "-@", str(max(1, threads)), "-o", str(out_bam), "-"],
+            ])
+        elif rename_steps:
+            cmd.extend(["-u", str(bam_file)])
+            run_pipeline([cmd, [BIN_SAM, "view", "-h", "-"], *rename_steps,
+                          [BIN_SAM, "view", "-b", "-@", str(max(1, threads)),
+                           "-o", str(out_bam), "-"]])
+        else:
+            cmd.extend(["-o", str(out_bam), str(bam_file)])
+            run_pipeline([cmd])
 
     cmd = [
         BIN_SAM, "index",

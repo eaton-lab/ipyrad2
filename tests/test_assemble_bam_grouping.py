@@ -137,7 +137,10 @@ def test_grouping_matches_manual_merge_at_assembly_outputs(tmp_path, genotype_mo
                  for start,piece in loci]
     a = make_bam(tmp_path/"a.bam", "", rg="libA", sample="replicateA", loci=loci, ref_length=3000)
     b = make_bam(tmp_path/"b.bam", "", rg="libB", sample="replicateB", loci=loci, ref_length=3000)
-    c = make_bam(tmp_path/"c.bam", "", rg="libC", sample="other", n=6, loci=alternate, ref_length=3000)
+    c = make_bam(tmp_path/"c.bam", "", rg="libC", sample="rad_observation", n=6, loci=alternate, ref_length=3000)
+    d = make_bam(tmp_path/"d.bam", "", rg="libD", sample="public_run", n=6, loci=alternate, ref_length=3000)
+    manual_c = make_bam(tmp_path/"manual_c.bam", "", rg="libC", sample="other", n=6, loci=alternate, ref_length=3000)
+    manual_d = make_bam(tmp_path/"manual_d.bam", "", rg="libD", sample="wgs", n=6, loci=alternate, ref_length=3000)
     # The fixture manually merges equivalent records with unique QNAMEs and
     # shared SM, independent of the grouping implementation.
     manual_sam = tmp_path/"manual.sam"
@@ -151,27 +154,52 @@ def test_grouping_matches_manual_merge_at_assembly_outputs(tmp_path, genotype_mo
     command(SAM,"sort","-o",manual,manual_sam)
     command(SAM,"index","-c",manual)
     rename = tmp_path/"rename.tsv"
-    rename.write_text("a.bam specimen\nb.bam specimen\n")
+    rename.write_text("a.bam specimen\nb.bam specimen\nc.bam other\nd.bam wgs\n")
     common = ["-r",ref,"-m","2","-a","2","-z","25","-g","10","-s","1","--min-locus-depth","5",
               "-c","2","-t","1","-qm","20","--evidence","loci",
               "--genotype-model",genotype_model,"--sfs-folds","2","--sfs-fit-loci","4"]
-    def run(out, bams, extra):
-        command(sys.executable,"-c","from ipyrad2.cli import main; main()","assemble","-d",*bams,"-o",out,*common,*extra)
+    def run(out, bams, wgs_bam, extra):
+        command(sys.executable,"-c","from ipyrad2.cli import main; main()","assemble","-d",*bams,"-w",wgs_bam,"-o",out,*common,*extra)
     grouped, control = tmp_path/"grouped", tmp_path/"control"
-    run(grouped,[a,b,c],["--rename",rename])
-    run(control,[manual,c],[])
+    run(grouped,[a,b,c],d,["--rename",rename])
+    run(control,[manual,manual_c],manual_d,[])
     # Compare output biological matrix and all variant genotypes/allele depths.
     gv = next(grouped.glob("*.vcf.gz")); cv = next(control.glob("*.vcf.gz"))
-    assert command(BCF,"query","-l",gv)==command(BCF,"query","-l",cv)=="other\nspecimen\n"
+    assert command(BCF,"query","-l",gv)==command(BCF,"query","-l",cv)=="other\nspecimen\nwgs\n"
     fmt = "%CHROM\t%POS\t%REF\t%ALT[\t%GT:%AD:%DP]\n"
     variants = command(BCF,"query","-f",fmt,gv)
     assert variants and variants==command(BCF,"query","-f",fmt,cv)
     assert not (grouped/"assembly_tmpdir").exists()
     report = json.loads(next(grouped.glob("*.stats.json")).read_text())
     assert report["run"]["inputs"]["RAD"]["specimen"] == [str(a),str(b)]
+    assert report["run"]["inputs"]["RAD"]["other"] == str(c)
+    assert report["run"]["inputs"]["WGS"]["wgs"] == str(d)
     control_report = json.loads(next(control.glob("*.stats.json")).read_text())
     for field in ("summary", "locus_filtering", "sample_masking", "alignment_summary",
                   "sample_summary", "read_filter_diagnostics", "locus_occupancy"):
         assert report[field] == control_report[field]
-    assert report["summary"]["samples"] == 2
+    assert report["summary"]["samples"] == 3
     assert report["summary"]["final_loci_written"] == 6
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("rg", ["original-rg", None])
+def test_singleton_rename_preserves_qnames_read_groups_and_source(tmp_path, paired, rg):
+    bam = make_bam(tmp_path/"input.bam", "ACGT"*25, rg=rg, sample="old-name", paired=paired)
+    original = hashlib.sha256(bam.read_bytes()).hexdigest()
+    result = prepare_filtered_analysis_bam(sname="renamed", bam_file=bam, is_paired=paired,
+        tmpdir=tmp_path, min_map_q=30, max_tlen=1000, max_softclip=None, max_nm=None,
+        min_aligned_len=None, threads=1, normalize_sample_name=True)
+    assert result.reads_before_filtering == result.reads_after_filtering == (6 if paired else 3)
+    header = command(SAM,"view","-H",result.bam_path)
+    groups = [dict(v.split(":",1) for v in line.split("\t")[1:])
+              for line in header.splitlines() if line.startswith("@RG\t")]
+    assert len(groups)==1 and groups[0]["SM"]=="renamed"
+    if rg is not None:
+        assert groups[0]["ID"]==rg and groups[0]["LB"]=="original-library"
+    before = command(SAM,"view",bam).splitlines()
+    after = command(SAM,"view",result.bam_path).splitlines()
+    assert sorted(l.split("\t")[0] for l in before)==sorted(l.split("\t")[0] for l in after)
+    assert all(f"RG:Z:{groups[0]['ID']}" in l.split("\t")[11:] for l in after)
+    assert hashlib.sha256(bam.read_bytes()).hexdigest()==original
+    assert not list(result.bam_path.parent.glob(".rename-*"))

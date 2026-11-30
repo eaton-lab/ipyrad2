@@ -296,7 +296,7 @@ final shared BED is accepted.
 ### Sample Naming, Grouping, and Masks
 
 - `--subsample`: select a subset of BAMs by filename or sample name
-- `--rename`: rename and optionally group BAMs by final sample name
+- `--rename`: rename and optionally group BAMs by final sample name; singleton read-group sample names are normalized in the filtered temporary BAM without modifying the original input
 - `--populations`: grouped-calling populations file
 - `-x, --masks`: site-pattern masks applied in the final assembled sequences
 
